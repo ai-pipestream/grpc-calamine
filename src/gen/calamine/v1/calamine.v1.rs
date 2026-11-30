@@ -39,6 +39,11 @@ pub struct CellData {
     /// Index into the stream header number formats, when supplied by the reader.
     #[prost(uint32, optional, tag="13")]
     pub style_id: ::core::option::Option<u32>,
+    /// The error string exactly as it appears in the file, set only when the
+    /// `error` variant is `CELL_ERROR_TYPE_OTHER`, whose enum value alone
+    /// cannot carry it.
+    #[prost(string, optional, tag="14")]
+    pub error_text: ::core::option::Option<::prost::alloc::string::String>,
     /// The cell value. The variants correspond one-to-one to the variants of
     /// `calamine::Data` / `calamine::DataRef`.
     #[prost(oneof="cell_data::Value", tags="1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11")]
@@ -445,6 +450,29 @@ pub enum CellErrorType {
     Value = 7,
     /// "Getting data" placeholder error. Displayed as `#DATA!`.
     GettingData = 8,
+    /// Spill range is blocked error. Displayed as `#SPILL!`.
+    Spill = 9,
+    /// Calculation error. Displayed as `#CALC!`.
+    Calc = 10,
+    /// Blocked access error. Displayed as `#BLOCKED!`.
+    Blocked = 11,
+    /// Unknown error. Displayed as `#UNKNOWN!`.
+    Unknown = 12,
+    /// Invalid field error. Displayed as `#FIELD!`.
+    Field = 13,
+    /// Connection error. Displayed as `#CONNECT!`.
+    Connect = 14,
+    /// Busy calculating error. Displayed as `#BUSY!`.
+    Busy = 15,
+    /// Python error. Displayed as `#PYTHON!`.
+    Python = 16,
+    /// An error value calamine does not recognize, kept as it appears in the
+    /// file. Maps to `CellErrorType::Other(String)`; the original text travels
+    /// in `CellData.error_text`. Any error variant a future calamine release
+    /// adds is also reported here, with its display string in `error_text`,
+    /// so new file content degrades to a readable error instead of a failed
+    /// conversion.
+    Other = 17,
 }
 impl CellErrorType {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -462,6 +490,15 @@ impl CellErrorType {
             Self::Ref => "CELL_ERROR_TYPE_REF",
             Self::Value => "CELL_ERROR_TYPE_VALUE",
             Self::GettingData => "CELL_ERROR_TYPE_GETTING_DATA",
+            Self::Spill => "CELL_ERROR_TYPE_SPILL",
+            Self::Calc => "CELL_ERROR_TYPE_CALC",
+            Self::Blocked => "CELL_ERROR_TYPE_BLOCKED",
+            Self::Unknown => "CELL_ERROR_TYPE_UNKNOWN",
+            Self::Field => "CELL_ERROR_TYPE_FIELD",
+            Self::Connect => "CELL_ERROR_TYPE_CONNECT",
+            Self::Busy => "CELL_ERROR_TYPE_BUSY",
+            Self::Python => "CELL_ERROR_TYPE_PYTHON",
+            Self::Other => "CELL_ERROR_TYPE_OTHER",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -476,6 +513,15 @@ impl CellErrorType {
             "CELL_ERROR_TYPE_REF" => Some(Self::Ref),
             "CELL_ERROR_TYPE_VALUE" => Some(Self::Value),
             "CELL_ERROR_TYPE_GETTING_DATA" => Some(Self::GettingData),
+            "CELL_ERROR_TYPE_SPILL" => Some(Self::Spill),
+            "CELL_ERROR_TYPE_CALC" => Some(Self::Calc),
+            "CELL_ERROR_TYPE_BLOCKED" => Some(Self::Blocked),
+            "CELL_ERROR_TYPE_UNKNOWN" => Some(Self::Unknown),
+            "CELL_ERROR_TYPE_FIELD" => Some(Self::Field),
+            "CELL_ERROR_TYPE_CONNECT" => Some(Self::Connect),
+            "CELL_ERROR_TYPE_BUSY" => Some(Self::Busy),
+            "CELL_ERROR_TYPE_PYTHON" => Some(Self::Python),
+            "CELL_ERROR_TYPE_OTHER" => Some(Self::Other),
             _ => None,
         }
     }

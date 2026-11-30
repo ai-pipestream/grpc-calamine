@@ -1319,10 +1319,7 @@ fn emit_range(
         }
         let mut values = Vec::with_capacity(pad + row.len());
         values.resize(pad, convert::empty_cell_data());
-        values.extend(
-            row.iter()
-                .map(|d| convert::cell_data(convert::data_value(d, is_1904))),
-        );
+        values.extend(row.iter().map(|d| convert::data_cell(d, is_1904)));
         if !batcher.push(tx, start.0 + offset as u32, values) {
             return;
         }
@@ -1556,13 +1553,13 @@ fn cell_tuple(
     table: Option<&Rc<RefCell<StringTable>>>,
 ) -> (u32, u32, pb::CellData) {
     let (row, col) = cell.get_position();
-    let value = match (cell.get_value(), table) {
-        (calamine::DataRef::SharedString(s), Some(table)) => {
-            pb::cell_data::Value::SharedStringId(table.borrow_mut().intern(s))
-        }
-        (value, _) => convert::data_ref_value(value, is_1904),
+    let data = match (cell.get_value(), table) {
+        (calamine::DataRef::SharedString(s), Some(table)) => convert::cell_data(
+            pb::cell_data::Value::SharedStringId(table.borrow_mut().intern(s)),
+        ),
+        (value, _) => convert::data_ref_cell(value, is_1904),
     };
-    (row, col, convert::cell_data(value))
+    (row, col, data)
 }
 
 /// A sheet's merged areas for its `RangeStarted` header, or the fact that
@@ -1668,19 +1665,16 @@ fn run_stream_worksheet_range(
                             if include_formulas {
                                 reader.next_cell_with_formula().map(|opt| {
                                     opt.map(|cell| {
-                                        let mut value = convert::cell_data(
-                                            match (&cell.value, table.as_ref()) {
-                                                (
-                                                    calamine::DataRef::SharedString(s),
-                                                    Some(table),
-                                                ) => pb::cell_data::Value::SharedStringId(
-                                                    table.borrow_mut().intern(s),
-                                                ),
-                                                (value, _) => {
-                                                    convert::data_ref_value(value, is_1904)
-                                                }
-                                            },
-                                        );
+                                        let mut value = match (&cell.value, table.as_ref()) {
+                                            (calamine::DataRef::SharedString(s), Some(table)) => {
+                                                convert::cell_data(
+                                                    pb::cell_data::Value::SharedStringId(
+                                                        table.borrow_mut().intern(s),
+                                                    ),
+                                                )
+                                            }
+                                            (value, _) => convert::data_ref_cell(value, is_1904),
+                                        };
                                         value.formula = cell.formula;
                                         value.style_id = reader.style_id();
                                         (cell.pos.0, cell.pos.1, value)

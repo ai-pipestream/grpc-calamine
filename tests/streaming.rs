@@ -713,6 +713,38 @@ async fn error_cells_map_to_typed_enum() {
     assert!(saw_error, "errors.xlsx must contain error cells");
 }
 
+/// The newer Excel error values added in calamine 0.39 map to their own enum
+/// values, and an error string calamine does not recognize arrives as
+/// `CELL_ERROR_TYPE_OTHER` with the file's own text in `error_text` instead
+/// of failing the sheet.
+#[tokio::test]
+async fn newer_and_unrecognized_error_values_keep_their_text() {
+    let client = start_server().await;
+    let sheet = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="e"><v>#SPILL!</v></c><c r="B1" t="e"><v>#CALC!</v></c><c r="C1" t="e"><v>#FOO!</v></c></row></sheetData></worksheet>"#;
+    let bytes = replace_zip_parts(
+        &xlsx_with_parts(&[]),
+        &[("xl/worksheets/sheet1.xml", sheet.to_vec())],
+    );
+    let opened = try_upload_bytes(&client, bytes, default_options())
+        .await
+        .unwrap();
+    let (_, cells) = sparse_cells(&client, &opened.workbook_id, false).await;
+    let expect = [
+        (0u32, pb::CellErrorType::Spill, None),
+        (1, pb::CellErrorType::Calc, None),
+        (2, pb::CellErrorType::Other, Some("#FOO!")),
+    ];
+    for (col, kind, text) in expect {
+        let cell = &cells[&(0, col)];
+        assert_eq!(
+            cell.value,
+            Some(pb::cell_data::Value::Error(kind as i32)),
+            "column {col}"
+        );
+        assert_eq!(cell.error_text.as_deref(), text, "column {col}");
+    }
+}
+
 /// Sanity check on the ground-truth helper itself: `Data::Empty` cells must
 /// appear as explicit empty variants, never as missing oneofs.
 #[test]
@@ -3149,7 +3181,7 @@ fn replace_zip_parts(bytes: &[u8], parts: &[(&str, Vec<u8>)]) -> Vec<u8> {
         let mut file = input.by_index(index).unwrap();
         let mut body = Vec::new();
         file.read_to_end(&mut body).unwrap();
-        let name = file.name().to_owned();
+        let name = file.name().unwrap().into_owned();
         if let Some((_, replacement)) = parts.iter().find(|(n, _)| *n == name) {
             body.clone_from(replacement);
         }
@@ -3297,7 +3329,7 @@ fn rebuild_xlsb_with_sheet(original: &[u8], entry_name: &str, new_sheet: Vec<u8>
     let mut replaced = false;
     for i in 0..zin.len() {
         let mut entry = zin.by_index(i).expect("entry");
-        let name = entry.name().to_string();
+        let name = entry.name().unwrap().into_owned();
         let mut body = Vec::new();
         entry.read_to_end(&mut body).expect("read entry");
         let body = if name == entry_name {

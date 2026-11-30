@@ -51,6 +51,38 @@ enum CellErrorType {
 
   // "Getting data" placeholder error. Displayed as `#DATA!`.
   CELL_ERROR_TYPE_GETTING_DATA = 8;
+
+  // Spill range is blocked error. Displayed as `#SPILL!`.
+  CELL_ERROR_TYPE_SPILL = 9;
+
+  // Calculation error. Displayed as `#CALC!`.
+  CELL_ERROR_TYPE_CALC = 10;
+
+  // Blocked access error. Displayed as `#BLOCKED!`.
+  CELL_ERROR_TYPE_BLOCKED = 11;
+
+  // Unknown error. Displayed as `#UNKNOWN!`.
+  CELL_ERROR_TYPE_UNKNOWN = 12;
+
+  // Invalid field error. Displayed as `#FIELD!`.
+  CELL_ERROR_TYPE_FIELD = 13;
+
+  // Connection error. Displayed as `#CONNECT!`.
+  CELL_ERROR_TYPE_CONNECT = 14;
+
+  // Busy calculating error. Displayed as `#BUSY!`.
+  CELL_ERROR_TYPE_BUSY = 15;
+
+  // Python error. Displayed as `#PYTHON!`.
+  CELL_ERROR_TYPE_PYTHON = 16;
+
+  // An error value calamine does not recognize, kept as it appears in the
+  // file. Maps to `CellErrorType::Other(String)`; the original text travels
+  // in `CellData.error_text`. Any error variant a future calamine release
+  // adds is also reported here, with its display string in `error_text`,
+  // so new file content degrades to a readable error instead of a failed
+  // conversion.
+  CELL_ERROR_TYPE_OTHER = 17;
 }
 
 // ExcelDateTimeType mirrors `calamine::ExcelDateTimeType`.
@@ -104,6 +136,10 @@ message CellData {
   optional string formula = 12;
   // Index into the stream header number formats, when supplied by the reader.
   optional uint32 style_id = 13;
+  // The error string exactly as it appears in the file, set only when the
+  // `error` variant is `CELL_ERROR_TYPE_OTHER`, whose enum value alone
+  // cannot carry it.
+  optional string error_text = 14;
 
   // The cell value. The variants correspond one-to-one to the variants of
   // `calamine::Data` / `calamine::DataRef`.

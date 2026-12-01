@@ -6,10 +6,9 @@
 //! calamine's xlsx, xlsb and ods readers read some parts of the package whole
 //! while they are being constructed, before any sheet is asked for. With the
 //! `picture` feature this server is built with, that is every embedded image,
-//! each one a `read_to_end` (xlsx/mod.rs:711-733, xlsb/mod.rs:449-474,
-//! ods.rs:811-840), and for xlsx and xlsb it is the shared-string table,
-//! parsed into owned strings (xlsx/mod.rs:346, xlsb/mod.rs:269). Nothing
-//! bounds either. Deflate reaches about 1,000:1, and the zip reader does not
+//! each one a `read_to_end` (xlsx/mod.rs:992, xlsb/mod.rs:759, ods.rs:975),
+//! and for xlsx and xlsb it is the shared-string table, parsed into owned
+//! strings (xlsx/mod.rs:389, xlsb/mod.rs:359). Nothing bounds either. Deflate reaches about 1,000:1, and the zip reader does not
 //! hold a deflated entry to the size the archive records for it, so a 5 MB
 //! upload can inflate to 5 GB inside `OpenWorkbook`. An allocation that size
 //! fails by aborting the process, which no panic supervisor can catch, and
@@ -30,7 +29,7 @@
 //! What is counted is each distinct image, once. calamine attaches an image to
 //! every drawing anchor and rich-data cell that embeds it, and those are free
 //! to multiply in the XML, but the pinned fork shares one copy of the bytes
-//! between them (ai-pipestream/calamine 23ae1f1), so the reader holds the
+//! between them (ai-pipestream/calamine b94951f), so the reader holds the
 //! distinct images and nothing per reference. The server hands pictures out
 //! through `pictures_iter`, one copy at a time, for the same reason.
 
@@ -241,9 +240,15 @@ pub fn inspect(bytes: &[u8], limits: &InflateLimits) -> Result<Inflated, Rejecte
         let Ok(mut entry) = zip.by_index(index) else {
             continue;
         };
-        match classify(entry.name()) {
+        // zip 9 hands entry names out as raw bytes, because calamine matches
+        // them as bytes and a name that is not UTF-8 must not fail the open.
+        // Decoded lossily here: a byte that is not UTF-8 cannot form one of
+        // the ASCII names or extensions matched below, so a replacement
+        // character never turns an unmatched entry into a matched one.
+        let entry_name = String::from_utf8_lossy(entry.name_raw()).into_owned();
+        match classify(&entry_name) {
             Some(Part::Picture) => {
-                let name = quoted(entry.name());
+                let name = quoted(&entry_name);
                 let room = limits.max_picture_total_bytes.saturating_sub(media_total);
                 let limit = limits.max_picture_bytes.min(room);
                 let size = match inflated_size(&mut entry, limit) {
@@ -263,8 +268,8 @@ pub fn inspect(bytes: &[u8], limits: &InflateLimits) -> Result<Inflated, Rejecte
                 media_total = media_total.saturating_add(size);
             }
             Some(Part::SharedStrings) => {
-                let name = quoted(entry.name());
-                let binary = normalize(entry.name()).ends_with(".bin");
+                let name = quoted(&entry_name);
+                let binary = normalize(&entry_name).ends_with(".bin");
                 let parsed = scan_shared_strings(&mut entry, name, binary, limits)?;
                 strings_total = strings_total.saturating_add(parsed);
             }
@@ -305,11 +310,12 @@ fn inflated_size(part: &mut impl Read, limit: u64) -> Option<u64> {
 /// return the estimate of what it costs parsed (see
 /// [`Inflated::shared_strings_bytes`]). `binary` is an xlsb table.
 ///
-/// calamine reads `uniqueCount` and calls `self.strings.reserve(n)` with it
-/// before reading a single entry (xlsx/mod.rs:360), so a 2 KB table that
-/// declares a trillion strings reserves 24 TB and aborts the process. The
-/// count cannot exceed one entry per [`MIN_SI_BYTES`] of the table, so a
-/// declaration above that is rejected before calamine ever reserves.
+/// calamine reads `uniqueCount` and reserves for it before reading a single
+/// entry (xlsx/mod.rs:403). Since 0.39 that reserve is capped at 8192 slots,
+/// so a lying count no longer aborts the process on its own; the check stays
+/// because the count cannot exceed one entry per [`MIN_SI_BYTES`] of the
+/// table, and a table that lies about itself is refused as malformed before
+/// any reader charges the store for what it claims to hold.
 ///
 /// `count` is not checked: it counts cell references, which legitimately far
 /// exceed the number of distinct strings, and calamine does not reserve on it.

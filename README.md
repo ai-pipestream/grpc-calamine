@@ -230,9 +230,9 @@ refused with `RESOURCE_EXHAUSTED` before its first event.
 
 One cost stays outside that budget, and outside every other limit here:
 calamine parses an XLS or ODS workbook into dense ranges while opening it,
-before the server sees a sheet. XLS ranges are allocated fallibly by the
-fork's `Range::from_sparse`, but one that merely fits is still allocated in
-full. ODS is capped by calamine at 100 million cells per sheet, past which
+before the server sees a sheet. XLS ranges are allocated fallibly by
+calamine's `Range::from_sparse` (bounded since 0.39), but one that merely
+fits is still allocated in full. ODS is capped by calamine at 100 million cells per sheet, past which
 `OpenWorkbook` is refused, but nothing caps its bytes: a repeated cell or row
 (`table:number-columns-repeated`, `table:number-rows-repeated`) is a copy of
 the cell's value per repetition, so one long string repeated is that string
@@ -381,40 +381,35 @@ contract.
 
 ### Building against patched calamine
 
-The API used is calamine 0.36, but `Cargo.toml` carries a
-`[patch.crates-io]` pinned to a commit of [`ai-pipestream/calamine`][fork]
-`pipestream-main`, which is upstream `master` with three fix branches
-merged, plus one commit of its own:
+The dependency is calamine 0.39.0, whose release includes the safety fixes
+earlier pins carried from the fork ([#695][p695], [#696][p696],
+[#697][p697]). `Cargo.toml` still carries a `[patch.crates-io]` pinned to a
+commit of [`ai-pipestream/calamine`][fork] `pipestream-main-0.39`, which is
+the upstream 0.39.0 tag plus three commits for APIs that have not been
+released upstream:
 
-| upstream defect | issue | fix |
-|---|---|---|
-| reversed `<dimension ref>` underflows the extent | [#692][i692] | [#695][p695] |
-| `from_sparse` densifies without a bound | [#693][i693] | [#697][p697] |
-| cell-ref column arithmetic overflows `u32` | [#694][i694] | [#696][p696] |
-| a picture is copied per anchor; a shared formula's `si` sizes a `Vec` | none upstream yet | [fork #2][f2] |
+| what the server uses | fork commit |
+|---|---|
+| `Reader::pictures_iter`, and one shared copy of an image however many anchors embed it | b94951f |
+| `declared_tables`, `number_formats`, and `style_id` on the incremental cell readers | a53fafe |
+| full source number-format identifier width | 01bc01d |
 
 `bench/` carries the same patch, because it is a separate crate and does not
 inherit one. Without it the harness would link crates.io calamine while the
 server links the fork, quietly falsifying its own claim to measure the same
 build. Both lock files pin the same commit.
 
-The server depends on one API the fork adds, `Reader::pictures_iter`, so it
-no longer builds against stock crates.io calamine; remove both `[patch]`
-sections once all four fixes are released, the last of them with that
-method. Every one of them guards against an upload that takes the process
-down: the `from_sparse` bound because calamine builds every XLS sheet with it
-when the workbook is opened, as the dense-range note under [Run](#run)
-explains, and the shared pictures because without them an image anchored many
-times is copied that many times before the server sees a sheet.
+The shared picture bytes guard against an upload that takes the process
+down: without them an image anchored many times is copied that many times
+before the server sees a sheet. The other commits feed the typed metadata
+the protobuf contract exposes (declared tables, number formats, per-cell
+style references). Remove both `[patch]` sections once these APIs are
+released upstream.
 
 [fork]: https://github.com/ai-pipestream/calamine
-[i692]: https://github.com/tafia/calamine/issues/692
-[i693]: https://github.com/tafia/calamine/issues/693
-[i694]: https://github.com/tafia/calamine/issues/694
 [p695]: https://github.com/tafia/calamine/pull/695
 [p696]: https://github.com/tafia/calamine/pull/696
 [p697]: https://github.com/tafia/calamine/pull/697
-[f2]: https://github.com/ai-pipestream/calamine/pull/2
 
 ```
 proto/calamine/v1/     protobuf contract (source of truth)

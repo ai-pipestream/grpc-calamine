@@ -11,6 +11,10 @@ use calamine::{CellErrorType, Data, DataRef, ExcelDateTime, Sheet, SheetVisible}
 use crate::proto::v1 as pb;
 
 /// Map `calamine::CellErrorType` onto `CellErrorType`.
+///
+/// `calamine::CellErrorType` is `#[non_exhaustive]`, so a variant added by a
+/// future calamine release maps to `Other`; its display string still reaches
+/// the client through [`cell_error_text`].
 #[must_use]
 pub fn cell_error_type(e: &CellErrorType) -> pb::CellErrorType {
     match e {
@@ -22,6 +26,44 @@ pub fn cell_error_type(e: &CellErrorType) -> pb::CellErrorType {
         CellErrorType::Ref => pb::CellErrorType::Ref,
         CellErrorType::Value => pb::CellErrorType::Value,
         CellErrorType::GettingData => pb::CellErrorType::GettingData,
+        CellErrorType::Spill => pb::CellErrorType::Spill,
+        CellErrorType::Calc => pb::CellErrorType::Calc,
+        CellErrorType::Blocked => pb::CellErrorType::Blocked,
+        CellErrorType::Unknown => pb::CellErrorType::Unknown,
+        CellErrorType::Field => pb::CellErrorType::Field,
+        CellErrorType::Connect => pb::CellErrorType::Connect,
+        CellErrorType::Busy => pb::CellErrorType::Busy,
+        CellErrorType::Python => pb::CellErrorType::Python,
+        CellErrorType::Other(_) => pb::CellErrorType::Other,
+        _ => pb::CellErrorType::Other,
+    }
+}
+
+/// The text that accompanies a cell error mapped to `CELL_ERROR_TYPE_OTHER`:
+/// the file's own string for `CellErrorType::Other`, or the display string of
+/// a variant newer than this build knows. `None` for every variant with an
+/// enum value of its own.
+#[must_use]
+pub fn cell_error_text(e: &CellErrorType) -> Option<String> {
+    match e {
+        CellErrorType::Other(text) => Some(text.clone()),
+        CellErrorType::Div0
+        | CellErrorType::NA
+        | CellErrorType::Name
+        | CellErrorType::Null
+        | CellErrorType::Num
+        | CellErrorType::Ref
+        | CellErrorType::Value
+        | CellErrorType::GettingData
+        | CellErrorType::Spill
+        | CellErrorType::Calc
+        | CellErrorType::Blocked
+        | CellErrorType::Unknown
+        | CellErrorType::Field
+        | CellErrorType::Connect
+        | CellErrorType::Busy
+        | CellErrorType::Python => None,
+        other => Some(other.to_string()),
     }
 }
 
@@ -108,7 +150,30 @@ pub fn cell_data(value: pb::cell_data::Value) -> pb::CellData {
         value: Some(value),
         formula: None,
         style_id: None,
+        error_text: None,
     }
+}
+
+/// Map an owned `calamine::Data` onto a full `CellData`, carrying the
+/// original text of an error that `CellErrorType` alone cannot represent.
+#[must_use]
+pub fn data_cell(d: &Data, is_1904: bool) -> pb::CellData {
+    let mut cell = cell_data(data_value(d, is_1904));
+    if let Data::Error(e) = d {
+        cell.error_text = cell_error_text(e);
+    }
+    cell
+}
+
+/// Map a borrowed `calamine::DataRef` onto a full `CellData`, carrying the
+/// original text of an error that `CellErrorType` alone cannot represent.
+#[must_use]
+pub fn data_ref_cell(d: &DataRef<'_>, is_1904: bool) -> pb::CellData {
+    let mut cell = cell_data(data_ref_value(d, is_1904));
+    if let DataRef::Error(e) = d {
+        cell.error_text = cell_error_text(e);
+    }
+    cell
 }
 
 /// Build an empty `CellData` (`Data::Empty`).
@@ -169,6 +234,10 @@ pub fn sheet(s: &Sheet) -> pb::Sheet {
 
 /// Build the `CalamineErrorKind` matching a top-level `calamine::Error`
 /// variant.
+///
+/// `calamine::Error` is `#[non_exhaustive]`, so a variant added by a future
+/// calamine release maps to `Unspecified`; its message still reaches the
+/// client through `calamine_error`, which formats the whole error.
 #[must_use]
 pub fn error_kind(e: &calamine::Error) -> pb::CalamineErrorKind {
     match e {
@@ -180,6 +249,7 @@ pub fn error_kind(e: &calamine::Error) -> pb::CalamineErrorKind {
         calamine::Error::Vba(_) => pb::CalamineErrorKind::Vba,
         calamine::Error::De(_) => pb::CalamineErrorKind::De,
         calamine::Error::Msg(_) => pb::CalamineErrorKind::Msg,
+        _ => pb::CalamineErrorKind::Unspecified,
     }
 }
 

@@ -15,20 +15,20 @@ exclude = ["bench", "demos"]
 
 [dependencies]
 calamine = { version = "0.39.0", features = ["picture"] }
-prost = "0.14.4"
+prost = "0.14.6"
 # Already in the tree through calamine; used by src/archive.rs to read the
 # `<sst>` count and the drawing anchors in the pre-open scan.
 quick-xml = "0.42"
-tokio = { version = "1.53.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
-tonic = { version = "0.14.6", features = ["gzip", "zstd"] }
-tonic-prost = "0.14.6"
-tonic-reflection = "0.14.6"
-uuid = { version = "1.24.0", features = ["v4"] }
+tonic = { version = "0.14.9", features = ["gzip", "zstd"] }
+tonic-prost = "0.14.9"
+tonic-reflection = "0.14.9"
+uuid = { version = "1.29.3", features = ["v4"] }
 # Already in the tree through calamine, with the same features, so this adds
 # no crate: the server reads the package itself first, to bound what calamine
 # inflates when it opens one (src/archive.rs).
-zip = { version = "9.1", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tokio-stream = { version = "0.1.19", features = ["net"] }

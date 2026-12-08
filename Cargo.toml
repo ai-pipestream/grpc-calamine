@@ -14,7 +14,7 @@ publish = false # Server binary plus demos; not a library for crates.io.
 exclude = ["bench", "demos"]
 
 [dependencies]
-calamine = { version = "0.39.0", features = ["picture"] }
+calamine = { version = "0.40.0", features = ["picture"] }
 prost = "0.14.6"
 # Already in the tree through calamine; used by src/archive.rs to read the
 # `<sst>` count and the drawing anchors in the pre-open scan.
@@ -34,23 +34,22 @@ zip = { version = "9.9", default-features = false, features = ["deflate"] }
 tokio-stream = { version = "0.1.19", features = ["net"] }
 
 # The fork carries APIs this server needs that are not in a calamine release
-# yet. The pinned commit is the fork's `pipestream-main-0.39` branch: the
-# upstream 0.39.0 release tag (which includes tafia/calamine#695, #696 and
-# #697, the fixes earlier pins carried) plus three fork-only commits:
+# yet. The pinned commit is the fork's `pipestream-main-0.40` branch: the
+# upstream 0.40.0 release tag plus three fork-only commits:
 #
-#   b94951f  every anchor of an xlsx picture shares one copy of the image.
+#   6a4bd40  every anchor of an xlsx picture shares one copy of the image.
 #         Adds `Reader::pictures_iter`, which the server uses to hand
 #         pictures out one copy at a time.
-#   a53fafe  metadata-only declared tables (`declared_tables`), cell style
+#   41fa1d1  metadata-only declared tables (`declared_tables`), cell style
 #         ids on the incremental readers (`style_id`), and workbook
 #         number-format catalogues (`number_formats`, `StyleNumberFormat`).
-#   01bc01d  full source number-format identifier width.
+#   2a5780d  full source number-format identifier width.
 #
 # Pinned by `rev`, not by branch, so `cargo update` cannot move it: a newer
 # fork commit is taken on purpose, by changing the rev here and in bench/.
 # Drop this section once the fork-only APIs are released upstream.
 [patch.crates-io]
-calamine = { git = "https://github.com/ai-pipestream/calamine.git", rev = "01bc01ddd4d5ea339f2e6cf1f09cabcbf62995b4" }
+calamine = { git = "https://github.com/ai-pipestream/calamine.git", rev = "2a5780d2237d2385cfbab5e25d3cb1a2362691fe" }
 
 [lints.rust]
 missing_docs = "warn"

@@ -14,10 +14,10 @@ default-run = "grpc-calamine-bench"
 # the same feature set and the same conversion code as the server it measures.
 grpc-calamine = { path = ".." }
 calamine = { version = "0.40.0", features = ["picture"] }
-prost = "0.14.4"
-tokio = { version = "1.53.1", features = ["full"] }
+prost = "0.14.6"
+tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = "0.1.19"
-tonic = { version = "0.14.6", features = ["gzip", "zstd"] }
+tonic = { version = "0.14.9", features = ["gzip", "zstd"] }
 serde_json = "1.0"
 # For the byte-counting connector: wire size is measured at the socket rather
 # than inferred from encoded payloads, so compression is measured honestly.

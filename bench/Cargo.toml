@@ -13,7 +13,7 @@ default-run = "grpc-calamine-bench"
 # Path dependency, so the benchmark provably links the same calamine build,
 # the same feature set and the same conversion code as the server it measures.
 grpc-calamine = { path = ".." }
-calamine = { version = "0.39.0", features = ["picture"] }
+calamine = { version = "0.40.0", features = ["picture"] }
 prost = "0.14.4"
 tokio = { version = "1.53.1", features = ["full"] }
 tokio-stream = "0.1.19"

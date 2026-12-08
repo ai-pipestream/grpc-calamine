@@ -14,7 +14,7 @@ publish = false # Server binary plus demos; not a library for crates.io.
 exclude = ["bench", "demos"]
 
 [dependencies]
-calamine = { version = "0.39.0", features = ["picture"] }
+calamine = { version = "0.40.0", features = ["picture"] }
 prost = "0.14.6"
 # Already in the tree through calamine; used by src/archive.rs to read the
 # `<sst>` count and the drawing anchors in the pre-open scan.

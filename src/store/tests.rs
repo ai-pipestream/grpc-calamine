@@ -360,14 +360,17 @@ fn a_closed_workbook_is_freed_without_the_blocking_pool() {
 /// Asks, when the workbook holding it is freed, whether the store has room.
 struct RoomWhenFreed {
     store: Weak<WorkbookStore>,
-    report: std::sync::mpsc::Sender<Result<(), LimitExceeded>>,
+    report: std::sync::mpsc::Sender<Option<Result<(), LimitExceeded>>>,
 }
 
 impl Drop for RoomWhenFreed {
     fn drop(&mut self) {
         let store = self.store.upgrade().expect("the test keeps the store");
+        // `None` when it is freed under the lock, which waiting would hide.
+        let registry = store.inner.try_read().ok();
+        let room = registry.map(|registry| store.fits(&registry, 1));
         // The receiver is gone once its test is over.
-        let _ = self.report.send(store.admits(1));
+        let _ = self.report.send(room);
     }
 }
 
@@ -391,7 +394,53 @@ fn an_open_keeps_the_room_it_made() {
     open(&store, "date.xlsx").expect("the expired workbook makes room");
     assert_eq!(
         room.try_recv().expect("already freed"),
-        Err(LimitExceeded::OpenWorkbooks { max: 1 }),
+        Some(Err(LimitExceeded::OpenWorkbooks { max: 1 })),
         "the only place is taken"
     );
+}
+
+/// Keeps the thread that frees the workbook holding it busy.
+struct SlowToFree {
+    started: std::sync::mpsc::Sender<()>,
+    finish: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drop for SlowToFree {
+    fn drop(&mut self) {
+        self.started.send(()).expect("the test waits for this");
+        self.finish.recv().expect("the test ends this");
+    }
+}
+
+/// A closed workbook's bytes are given back before it is freed, so closed ones
+/// must not pile up: with one being freed and one waiting, the next is freed
+/// by whoever closes it, which slows that caller down.
+#[test]
+fn closed_workbooks_do_not_pile_up_behind_a_slow_free() {
+    let store = Arc::new(WorkbookStore::new());
+    let (started, has_started) = std::sync::mpsc::channel();
+    let (end, finish) = std::sync::mpsc::channel();
+    let (slow, entry) = open(&store, "date.xlsx").expect("open");
+    *entry.on_free.lock().expect("unpoisoned") = Some(Box::new(SlowToFree { started, finish }));
+    drop(entry);
+    let (waiting, waiting_freed) = open_watched(&store);
+    let (next, next_freed) = open_watched(&store);
+
+    assert!(store.close(&slow));
+    has_started
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the slow one is being freed");
+    assert!(store.close(&waiting));
+    assert!(store.close(&next));
+    let next_freed = next_freed.try_recv();
+    let still_waiting = waiting_freed.try_recv().is_err();
+    end.send(()).expect("the slow free waits for this");
+
+    let (thread, unlocked) = next_freed.expect("freed before close returned");
+    assert_eq!(thread, std::thread::current().id());
+    assert!(unlocked, "freed under the store lock");
+    assert!(still_waiting, "one may wait");
+    waiting_freed
+        .recv_timeout(Duration::from_secs(60))
+        .expect("freed once the slow one is");
 }

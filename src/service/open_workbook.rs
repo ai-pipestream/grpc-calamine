@@ -116,7 +116,8 @@ impl CalamineGrpc {
         // one that came in during the parse would lose to the finished parse.
         // Giving way lets the connection read it and the layer act on it.
         // Three turns are what that takes when the cancel is still in the
-        // socket; the fourth is spare. All four cost microseconds.
+        // socket; the fourth is spare. On an idle worker all four together cost
+        // a microsecond.
         for _ in 0..4 {
             tokio::task::yield_now().await;
         }

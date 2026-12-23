@@ -41,7 +41,8 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use calamine::{
@@ -586,7 +587,7 @@ pub struct WorkbookStore {
     limits: StoreLimits,
     formats: FormatSet,
     /// Closed workbooks, on their way to the thread that frees them.
-    retired: mpsc::Sender<Vec<Arc<WorkbookEntry>>>,
+    retired: SyncSender<Vec<Arc<WorkbookEntry>>>,
 }
 
 /// The workbooks, behind the store's lock.
@@ -1087,11 +1088,14 @@ impl WorkbookStore {
     ///
     /// Panics if the store lock was poisoned by a panic on another thread.
     pub fn close(&self, id: &str) -> bool {
-        // The lock is released at the end of this statement.
-        let Some(entry) = self.write().entries.remove(id) else {
-            return false;
+        let entry = {
+            let mut registry = self.write();
+            let Some(entry) = registry.entries.remove(id) else {
+                return false;
+            };
+            self.budget.give(entry.held_bytes);
+            entry
         };
-        self.budget.give(entry.held_bytes);
         self.retire(vec![entry]);
         true
     }
@@ -1115,8 +1119,12 @@ impl WorkbookStore {
         if entries.is_empty() {
             return;
         }
-        // Without its thread the store frees them here: slower, not wrong.
-        if let Err(mpsc::SendError(entries)) = self.retired.send(entries) {
+        // The thread is behind (or gone), so the caller frees them. That
+        // holds it up, and must: the bytes are back in the budget already,
+        // and opens would outrun the frees until memory is gone.
+        if let Err(TrySendError::Full(entries) | TrySendError::Disconnected(entries)) =
+            self.retired.try_send(entries)
+        {
             drop(entries);
         }
     }
@@ -1220,8 +1228,9 @@ impl WorkbookStore {
 /// other request on an async worker thread, and closing is called from there.
 /// The thread is the store's own, not one of tokio's blocking pool: closing
 /// must work when the pool is busy or the system gives it no more threads.
-fn start_freeing() -> mpsc::Sender<Vec<Arc<WorkbookEntry>>> {
-    let (closed, to_free) = mpsc::channel::<Vec<Arc<WorkbookEntry>>>();
+fn start_freeing() -> SyncSender<Vec<Arc<WorkbookEntry>>> {
+    // Room for one, so at most two closes wait to be freed.
+    let (closed, to_free) = sync_channel::<Vec<Arc<WorkbookEntry>>>(1);
     std::thread::Builder::new()
         .name("workbook-free".into())
         .spawn(move || to_free.into_iter().for_each(drop))

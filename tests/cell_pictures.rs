@@ -21,7 +21,8 @@ fn rels(kind: &str, target: &str) -> String {
 }
 
 /// A1 shows an `IMAGE()` and B2 holds a placed picture. Each is the first of
-/// its own list, so only the kind of the value tells them apart.
+/// its own list, so only the kind of the value tells them apart. The metadata
+/// says which value a cell has, in another order than that of the cells.
 fn workbook() -> Vec<u8> {
     let parts = [
         ("_rels/.rels", rels("officeDocument", "xl/workbook.xml")),
@@ -35,7 +36,13 @@ fn workbook() -> Vec<u8> {
         (
             "xl/worksheets/sheet1.xml",
             format!(
-                r##"<worksheet xmlns="{MAIN}"><sheetData><row r="1"><c r="A1" t="e" vm="1"><v>#VALUE!</v></c></row><row r="2"><c r="B2" t="e" vm="2"><v>#VALUE!</v></c></row></sheetData></worksheet>"##
+                r##"<worksheet xmlns="{MAIN}"><sheetData><row r="1"><c r="A1" t="e" vm="1"><f>_xlfn.IMAGE("https://example.com/shown.png")</f><v>#VALUE!</v></c></row><row r="2"><c r="B2" t="e" vm="2"><v>#VALUE!</v></c></row></sheetData></worksheet>"##
+            ),
+        ),
+        (
+            "xl/metadata.xml",
+            format!(
+                r#"<metadata xmlns="{MAIN}" xmlns:xlrd="http://schemas.microsoft.com/office/spreadsheetml/2017/richdata"><metadataTypes count="1"><metadataType name="XLRICHVALUE" minSupportedVersion="120000"/></metadataTypes><futureMetadata name="XLRICHVALUE" count="2"><bk><extLst><ext uri="{{3e2802c4-a4d2-4d8b-9148-e3be6c30e623}}"><xlrd:rvb i="1"/></ext></extLst></bk><bk><extLst><ext uri="{{3e2802c4-a4d2-4d8b-9148-e3be6c30e623}}"><xlrd:rvb i="0"/></ext></extLst></bk></futureMetadata><valueMetadata count="2"><bk><rc t="1" v="0"/></bk><bk><rc t="1" v="1"/></bk></valueMetadata></metadata>"#
             ),
         ),
         (
@@ -45,7 +52,7 @@ fn workbook() -> Vec<u8> {
         ),
         (
             "xl/richData/rdrichvalue.xml",
-            r#"<rvData><rv s="1"><v>0</v><v>1</v></rv><rv s="0"><v>0</v><v>5</v></rv></rvData>"#
+            r#"<rvData><rv s="0"><v>0</v><v>5</v></rv><rv s="1"><v>0</v><v>1</v></rv></rvData>"#
                 .to_string(),
         ),
         (

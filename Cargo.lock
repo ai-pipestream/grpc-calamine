@@ -117,7 +117,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 [[package]]
 name = "calamine"
 version = "0.40.0"
-source = "git+https://github.com/ai-pipestream/calamine.git?rev=2a5780d2237d2385cfbab5e25d3cb1a2362691fe#2a5780d2237d2385cfbab5e25d3cb1a2362691fe"
+source = "git+https://github.com/ai-pipestream/calamine.git?rev=c03b7a8a8c3958264fec40a6053cde2d4db3c5d1#c03b7a8a8c3958264fec40a6053cde2d4db3c5d1"
 dependencies = [
  "atoi_simd",
  "byteorder",

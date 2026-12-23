@@ -44,12 +44,14 @@ tokio-stream = { version = "0.1.19", features = ["net"] }
 #         ids on the incremental readers (`style_id`), and workbook
 #         number-format catalogues (`number_formats`, `StyleNumberFormat`).
 #   2a5780d  full source number-format identifier width.
+#   c03b7a8  the picture an IMAGE() formula shows is found in its cell, and is
+#         not taken for a picture placed in another cell.
 #
 # Pinned by `rev`, not by branch, so `cargo update` cannot move it: a newer
 # fork commit is taken on purpose, by changing the rev here and in bench/.
 # Drop this section once the fork-only APIs are released upstream.
 [patch.crates-io]
-calamine = { git = "https://github.com/ai-pipestream/calamine.git", rev = "2a5780d2237d2385cfbab5e25d3cb1a2362691fe" }
+calamine = { git = "https://github.com/ai-pipestream/calamine.git", rev = "c03b7a8a8c3958264fec40a6053cde2d4db3c5d1" }
 
 [lints.rust]
 missing_docs = "warn"

@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
+mod open_workbook;
 mod parse_workbook;
 
 use crate::convert;
@@ -339,63 +340,6 @@ impl CalamineGrpc {
         WorkbookStore::spawn_reaper(&self.store)
     }
 
-    /// Read an upload's options and file bytes, refusing it as soon as it
-    /// breaks a rule. Bounded per frame by the stall limit; the caller bounds
-    /// it as a whole.
-    async fn receive_upload(
-        &self,
-        mut stream: Streaming<pb::OpenWorkbookRequest>,
-    ) -> Result<(pb::WorkbookFormat, Option<HeaderRow>, Vec<u8>), Status> {
-        // First frame must carry the options.
-        let first = next_frame(&mut stream, self.upload_stall)
-            .await?
-            .ok_or_else(|| Status::invalid_argument("empty upload: no frames received"))?;
-        let Some(pb::open_workbook_request::Payload::Options(options)) = first.payload else {
-            return Err(Status::invalid_argument(
-                "first upload frame must carry `options`",
-            ));
-        };
-        let (format_hint, header_row) = open_options(&options)?;
-
-        // Remaining frames are file bytes; held in memory only.
-        let mut bytes = Vec::new();
-        while let Some(frame) = next_frame(&mut stream, self.upload_stall).await? {
-            match frame.payload {
-                // A frame that carries nothing would let a client keep an
-                // upload alive without ever sending the workbook.
-                Some(pb::open_workbook_request::Payload::Chunk(chunk)) if chunk.is_empty() => {
-                    return Err(Status::invalid_argument(
-                        "an upload chunk must carry at least one byte",
-                    ));
-                }
-                Some(pb::open_workbook_request::Payload::Chunk(chunk)) => {
-                    accept_chunk(&self.store, self.max_workbook_bytes, &mut bytes, &chunk)?;
-                }
-                _ => {
-                    return Err(Status::invalid_argument(
-                        "`options` frame must be the first and only options frame",
-                    ));
-                }
-            }
-        }
-        if bytes.is_empty() {
-            return Err(Status::invalid_argument("upload contained no file bytes"));
-        }
-        Ok((format_hint, header_row, bytes))
-    }
-
-    /// Take an upload slot, or refuse the upload.
-    fn admit_upload(&self) -> Result<tokio::sync::OwnedSemaphorePermit, Status> {
-        Arc::clone(&self.upload_slots)
-            .try_acquire_owned()
-            .map_err(|_| {
-                Status::resource_exhausted(
-                    "too many uploads in progress; retry shortly or raise \
-                     GRPC_CALAMINE_MAX_CONCURRENT_UPLOADS",
-                )
-            })
-    }
-
     /// Take a streaming slot, or refuse the request.
     fn admit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, Status> {
         Arc::clone(&self.stream_slots)
@@ -541,21 +485,6 @@ fn store_error_status(e: StoreError) -> Status {
         unknown @ StoreError::NoAcceptedFormat { .. } => {
             Status::invalid_argument(format!("cannot open workbook: {unknown}"))
         }
-    }
-}
-
-/// The next upload frame, or `DEADLINE_EXCEEDED` once the client has sent
-/// nothing for `stall`.
-async fn next_frame<T>(
-    stream: &mut Streaming<T>,
-    stall: std::time::Duration,
-) -> Result<Option<T>, Status> {
-    match tokio::time::timeout(stall, stream.message()).await {
-        Ok(frame) => frame,
-        Err(_) => Err(Status::deadline_exceeded(format!(
-            "the client sent nothing for {stall:?} in the middle of an upload; \
-             abandoning it so its upload slot can be reused"
-        ))),
     }
 }
 
@@ -2155,42 +2084,7 @@ impl CalamineService for CalamineGrpc {
         &self,
         request: Request<Streaming<pb::OpenWorkbookRequest>>,
     ) -> Result<Response<pb::OpenWorkbookResponse>, Status> {
-        // Admitted before a single frame is read, so a refused upload has
-        // buffered nothing. The permit moves into the parse below and is
-        // released when the workbook is parsed, or when the client leaves.
-        let permit = self.admit_upload()?;
-        let stream = request.into_inner();
-        let upload = self.receive_upload(stream);
-        let (format_hint, header_row, bytes) = if self.upload_deadline.is_zero() {
-            upload.await?
-        } else {
-            tokio::time::timeout(self.upload_deadline, upload)
-                .await
-                .map_err(|_| {
-                    Status::deadline_exceeded(format!(
-                        "the upload did not finish within {:?}; abandoning it so its \
-                         upload slot can be reused (GRPC_CALAMINE_UPLOAD_DEADLINE_SECS)",
-                        self.upload_deadline
-                    ))
-                })??
-        };
-
-        let store = Arc::clone(&self.store);
-        let (id, entry) = tokio::task::spawn_blocking(move || {
-            // Held until the parse ends even if the client has gone, so
-            // abandoned uploads cannot pile up parses past the cap.
-            let _permit = permit;
-            store.open(bytes, format_hint, header_row)
-        })
-        .await
-        .map_err(|e| Status::internal(format!("parser task failed: {e}")))?
-        .map_err(store_error_status)?;
-
-        Ok(Response::new(pb::OpenWorkbookResponse {
-            workbook_id: id,
-            detected_format: entry.format as i32,
-            metadata: Some(entry.metadata.clone()),
-        }))
+        self.receive_and_open(request.into_inner()).await
     }
 
     async fn close_workbook(

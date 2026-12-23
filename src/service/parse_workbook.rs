@@ -19,9 +19,10 @@ use calamine::HeaderRow;
 use tokio::sync::mpsc;
 use tonic::{Status, Streaming};
 
+use super::open_workbook::next_frame;
 use super::{
     CONSUMER_STALL, STALL_REASON, STREAM_CHANNEL_CAPACITY, TERMINAL_FAILURE, accept_chunk,
-    next_frame, open_options, panic_detail, run_get_pictures, run_stream_vba_project,
+    open_options, panic_detail, run_get_pictures, run_stream_vba_project,
     run_stream_worksheet_formula, run_stream_worksheet_range, send_event, store_error_status,
 };
 use crate::proto::v1 as pb;

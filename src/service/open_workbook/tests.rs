@@ -13,24 +13,34 @@ use crate::proto::v1::open_workbook_request::Payload;
 /// (300 s), which would otherwise clean up what these tests look for.
 const PATIENCE: Duration = Duration::from_secs(120);
 
-/// Serve `grpc` on a local port. Returns a client and the store behind it.
-async fn serve(grpc: CalamineGrpc) -> (CalamineServiceClient<Channel>, Arc<WorkbookStore>) {
+/// Serve `grpc` on a local port. Returns its address and the store behind it.
+async fn listen(grpc: CalamineGrpc) -> (String, Arc<WorkbookStore>) {
     let store = Arc::clone(&grpc.store);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
-    let addr = listener.local_addr().expect("bound");
+    let address = format!("http://{}", listener.local_addr().expect("bound"));
     tokio::spawn(
         Server::builder()
             .add_service(grpc.into_service())
             .serve_with_incoming(TcpListenerStream::new(listener)),
     );
-    let channel = Endpoint::from_shared(format!("http://{addr}"))
+    (address, store)
+}
+
+async fn connect(address: &str) -> CalamineServiceClient<Channel> {
+    let channel = Endpoint::from_shared(address.to_owned())
         .expect("address")
         .connect()
         .await
         .expect("connect");
-    (CalamineServiceClient::new(channel), store)
+    CalamineServiceClient::new(channel)
+}
+
+/// Serve `grpc` and connect to it.
+async fn serve(grpc: CalamineGrpc) -> (CalamineServiceClient<Channel>, Arc<WorkbookStore>) {
+    let (address, store) = listen(grpc).await;
+    (connect(&address).await, store)
 }
 
 /// A workbook that takes a debug build seconds to open: `strings` shared
@@ -127,6 +137,48 @@ async fn a_client_that_leaves_during_the_parse_leaves_nothing_open() {
         .into_inner();
     assert_eq!(store.len(), 1);
     assert!(store.get(&opened.workbook_id).is_some());
+}
+
+/// The same when the server gets to see the cancel only together with the
+/// finished parse, because its one worker was busy until then.
+#[test]
+fn a_cancel_that_arrives_with_the_finished_parse_closes_the_workbook() {
+    let one_worker = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime")
+    };
+    let (server, clients) = (one_worker(), one_worker());
+    let (address, store) = server.block_on(listen(CalamineGrpc::new(WorkbookStore::new())));
+    let mut client = clients.block_on(connect(&address));
+    let upload = frames(&slow_workbook(200_000));
+    let call = clients.spawn(async move { client.open_workbook(tokio_stream::iter(upload)).await });
+    clients.block_on(until("the parse starts", || store.held_bytes() > 0));
+
+    let (busy, is_busy) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    server.spawn(async move {
+        busy.send(()).expect("the test waits");
+        released.recv().expect("the test releases the worker");
+    });
+    is_busy.recv_timeout(PATIENCE).expect("the worker is busy");
+    assert!(store.is_empty(), "the parse had not finished");
+    call.abort();
+    clients.block_on(async {
+        assert!(call.await.is_err_and(|e| e.is_cancelled()));
+        until("the parse ends", || !store.is_empty()).await;
+        // Time for the cancel to cross the loopback interface.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+    assert_eq!(store.len(), 1, "the server has seen neither yet");
+
+    release.send(()).expect("the worker waits");
+    clients.block_on(until("the abandoned workbook is closed", || {
+        store.is_empty()
+    }));
+    assert_eq!(store.held_bytes(), 0);
 }
 
 /// The client's own deadline ends an upload that has stalled, long before the

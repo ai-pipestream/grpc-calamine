@@ -41,7 +41,7 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 use std::time::{Duration, Instant};
 
 use calamine::{
@@ -585,6 +585,8 @@ pub struct WorkbookStore {
     budget: Arc<Budget>,
     limits: StoreLimits,
     formats: FormatSet,
+    /// Closed workbooks, on their way to the thread that frees them.
+    retired: mpsc::Sender<Vec<Arc<WorkbookEntry>>>,
 }
 
 /// The workbooks, behind the store's lock.
@@ -748,6 +750,11 @@ impl WorkbookStore {
     }
 
     /// Create an empty store bounded by `limits`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the system cannot start the thread that frees closed
+    /// workbooks.
     #[must_use]
     pub fn with_limits(limits: StoreLimits) -> Self {
         Self {
@@ -758,6 +765,7 @@ impl WorkbookStore {
             }),
             limits,
             formats: FormatSet::ALL,
+            retired: start_freeing(),
         }
     }
 
@@ -822,22 +830,31 @@ impl WorkbookStore {
             let idle = self.sweep(&mut registry, Instant::now());
             (idle, self.fits(&registry, bytes))
         };
-        retire(idle);
+        self.retire(idle);
         fits
     }
 
     /// Take room for a workbook of `bytes`, closing idle workbooks first.
     fn reserve(&self, bytes: u64) -> Result<Reservation<'_>, LimitExceeded> {
-        let idle = {
+        let (idle, reservation) = {
             let mut registry = self.write();
-            self.sweep(&mut registry, Instant::now())
+            let idle = self.sweep(&mut registry, Instant::now());
+            // Taken before the lock is given up, or another open could take
+            // the room this one has just made.
+            (idle, self.take_room(&mut registry, bytes))
         };
         // Freed before the workbook they made room for is parsed. This is
-        // blocking work already, so there is no thread to hand it to.
+        // blocking work already, so there is no need to hand it on.
         drop(idle);
+        reservation
+    }
 
-        let mut registry = self.write();
-        self.fits(&registry, bytes)?;
+    fn take_room(
+        &self,
+        registry: &mut Registry,
+        bytes: u64,
+    ) -> Result<Reservation<'_>, LimitExceeded> {
+        self.fits(registry, bytes)?;
         // Readers beyond a workbook's first take from the budget without the
         // registry lock, so the bytes are taken, not just checked.
         self.budget
@@ -1075,7 +1092,7 @@ impl WorkbookStore {
             return false;
         };
         self.budget.give(entry.held_bytes);
-        retire(vec![entry]);
+        self.retire(vec![entry]);
         true
     }
 
@@ -1088,8 +1105,20 @@ impl WorkbookStore {
     pub fn evict_idle(&self) -> usize {
         let idle = self.sweep(&mut self.write(), Instant::now());
         let closed = idle.len();
-        retire(idle);
+        self.retire(idle);
         closed
+    }
+
+    /// Hand closed workbooks to the thread that frees them. One a read still
+    /// holds is not freed there but when that read ends.
+    fn retire(&self, entries: Vec<Arc<WorkbookEntry>>) {
+        if entries.is_empty() {
+            return;
+        }
+        // Without its thread the store frees them here: slower, not wrong.
+        if let Err(mpsc::SendError(entries)) = self.retired.send(entries) {
+            drop(entries);
+        }
     }
 
     /// Take every workbook unused for at least the idle TTL as of `now` out
@@ -1183,20 +1212,21 @@ impl WorkbookStore {
     }
 }
 
-/// Free closed workbooks on the blocking pool when there is a runtime to ask,
-/// and here when there is not.
+/// Start the thread that frees closed workbooks. It ends when the store, which
+/// holds the only sender, is gone and everything sent is freed.
 ///
 /// A large workbook is hundreds of megabytes and, with its shared strings,
 /// millions of heap blocks. Freeing that takes long enough to hold up every
 /// other request on an async worker thread, and closing is called from there.
-/// One a read still holds is not freed here but when that read ends.
-fn retire(entries: Vec<Arc<WorkbookEntry>>) {
-    if entries.is_empty() {
-        return;
-    }
-    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        runtime.spawn_blocking(move || drop(entries));
-    }
+/// The thread is the store's own, not one of tokio's blocking pool: closing
+/// must work when the pool is busy or the system gives it no more threads.
+fn start_freeing() -> mpsc::Sender<Vec<Arc<WorkbookEntry>>> {
+    let (closed, to_free) = mpsc::channel::<Vec<Arc<WorkbookEntry>>>();
+    std::thread::Builder::new()
+        .name("workbook-free".into())
+        .spawn(move || to_free.into_iter().for_each(drop))
+        .expect("the store needs a thread to free workbooks on");
+    closed
 }
 
 #[cfg(test)]

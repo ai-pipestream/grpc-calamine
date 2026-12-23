@@ -332,13 +332,66 @@ fn an_open_frees_what_it_replaces_off_the_lock() {
     assert!(unlocked, "freed under the store lock");
 }
 
-/// Without a runtime there is no pool to hand the workbook to, and it is
-/// freed before `close` returns.
+/// Closing does not need tokio's blocking pool, whose threads may all be busy,
+/// or a runtime at all.
 #[test]
-fn without_a_runtime_a_closed_workbook_is_freed_in_place() {
+fn a_closed_workbook_is_freed_without_the_blocking_pool() {
     let store = Arc::new(WorkbookStore::new());
     let (id, freed) = open_watched(&store);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    let busy = runtime.spawn_blocking(move || finished.recv());
+    assert!(runtime.block_on(async { store.close(&id) }));
+    let on_a_runtime = freed.recv_timeout(Duration::from_secs(60));
+    finish.send(()).expect("the pool's thread waits for this");
+    runtime.block_on(busy).expect("join").expect("received");
+    on_a_runtime.expect("freed while the pool was busy");
+
+    let (id, freed) = open_watched(&store);
     assert!(store.close(&id));
-    let (_, unlocked) = freed.try_recv().expect("already freed");
-    assert!(unlocked, "freed under the store lock");
+    freed
+        .recv_timeout(Duration::from_secs(60))
+        .expect("freed without a runtime");
+}
+
+/// Asks, when the workbook holding it is freed, whether the store has room.
+struct RoomWhenFreed {
+    store: Weak<WorkbookStore>,
+    report: std::sync::mpsc::Sender<Result<(), LimitExceeded>>,
+}
+
+impl Drop for RoomWhenFreed {
+    fn drop(&mut self) {
+        let store = self.store.upgrade().expect("the test keeps the store");
+        // The receiver is gone once its test is over.
+        let _ = self.report.send(store.admits(1));
+    }
+}
+
+/// The room an open makes by closing an idle workbook is its own: nobody else
+/// can take it while the idle one is freed.
+#[test]
+fn an_open_keeps_the_room_it_made() {
+    let store = Arc::new(WorkbookStore::with_limits(limits(
+        1,
+        u64::MAX,
+        Duration::from_millis(1),
+    )));
+    let (report, room) = std::sync::mpsc::channel();
+    let (_, entry) = open(&store, "date.xlsx").expect("open");
+    *entry.on_free.lock().expect("unpoisoned") = Some(Box::new(RoomWhenFreed {
+        store: Arc::downgrade(&store),
+        report,
+    }));
+    drop(entry);
+    std::thread::sleep(Duration::from_millis(5));
+    open(&store, "date.xlsx").expect("the expired workbook makes room");
+    assert_eq!(
+        room.try_recv().expect("already freed"),
+        Err(LimitExceeded::OpenWorkbooks { max: 1 }),
+        "the only place is taken"
+    );
 }

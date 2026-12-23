@@ -3,13 +3,14 @@
 //! `OpenWorkbook`: receive the upload, open the workbook, hand its id over.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use calamine::HeaderRow;
 use tonic::{Response, Status, Streaming};
 
 use super::{CalamineGrpc, accept_chunk, open_options, store_error_status};
 use crate::proto::v1 as pb;
-use crate::store::{StoreError, WorkbookEntry, WorkbookStore};
+use crate::store::{StoreError, WorkbookStore};
 
 /// A workbook that was opened but whose id no client has been given yet.
 /// Dropped, it closes the workbook.
@@ -21,9 +22,11 @@ use crate::store::{StoreError, WorkbookEntry, WorkbookStore};
 /// waiting out the idle TTL with its memory and its place in the store.
 struct Unclaimed {
     store: Arc<WorkbookStore>,
-    id: String,
-    entry: Arc<WorkbookEntry>,
-    claimed: bool,
+    /// The answer that gives a client the id, and with it the workbook.
+    /// `None` once a client has it. The workbook itself is not held here:
+    /// dropping this must not be what frees it.
+    answer: Option<pb::OpenWorkbookResponse>,
+    parse_time: Duration,
 }
 
 impl Unclaimed {
@@ -34,32 +37,34 @@ impl Unclaimed {
         format_hint: pb::WorkbookFormat,
         header_row: Option<HeaderRow>,
     ) -> Result<Self, StoreError> {
-        let (id, entry) = store.open(bytes, format_hint, header_row)?;
+        let started = Instant::now();
+        let (workbook_id, entry) = store.open(bytes, format_hint, header_row)?;
         Ok(Self {
             store,
-            id,
-            entry,
-            claimed: false,
+            answer: Some(pb::OpenWorkbookResponse {
+                workbook_id,
+                detected_format: entry.format as i32,
+                metadata: Some(entry.metadata.clone()),
+            }),
+            parse_time: started.elapsed(),
         })
     }
 
-    /// The answer that gives the client the id, and with it the workbook.
     fn claim(mut self) -> pb::OpenWorkbookResponse {
-        self.claimed = true;
-        pb::OpenWorkbookResponse {
-            workbook_id: self.id.clone(),
-            detected_format: self.entry.format as i32,
-            metadata: Some(self.entry.metadata.clone()),
-        }
+        self.answer.take().expect("claimed once, by value")
     }
 }
 
 impl Drop for Unclaimed {
     fn drop(&mut self) {
-        if !self.claimed && self.store.close(&self.id) {
+        let Some(answer) = &self.answer else {
+            return;
+        };
+        if self.store.close(&answer.workbook_id) {
             eprintln!(
                 "grpc-calamine: closed a workbook whose client left while it was being \
-                 opened; {} open, holding {} bytes",
+                 opened, which took {:?}; {} open, holding {} bytes",
+                self.parse_time,
                 self.store.len(),
                 self.store.held_bytes()
             );
@@ -107,6 +112,14 @@ impl CalamineGrpc {
         .await
         .map_err(|e| Status::internal(format!("parser task failed: {e}")))?
         .map_err(store_error_status)?;
+        // The HTTP/2 layer polls this future before it looks for a cancel, so
+        // one that came in during the parse would lose to the finished parse.
+        // Giving way lets the connection read it and the layer act on it.
+        // Three turns are what that takes when the cancel is still in the
+        // socket; the fourth is spare. All four cost microseconds.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
         Ok(Response::new(opened.claim()))
     }
 

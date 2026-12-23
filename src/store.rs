@@ -437,6 +437,9 @@ pub struct WorkbookEntry {
     budget: Arc<Budget>,
     /// When an RPC last used this workbook, for the idle TTL.
     last_used: Mutex<Instant>,
+    /// Dropped with the workbook, so a test can tell where that happens.
+    #[cfg(test)]
+    on_free: Mutex<Option<Box<dyn std::any::Any + Send>>>,
 }
 
 impl WorkbookEntry {
@@ -814,15 +817,26 @@ impl WorkbookStore {
         if self.fits(&self.read(), bytes).is_ok() {
             return Ok(());
         }
-        let mut registry = self.write();
-        self.sweep(&mut registry, Instant::now());
-        self.fits(&registry, bytes)
+        let (idle, fits) = {
+            let mut registry = self.write();
+            let idle = self.sweep(&mut registry, Instant::now());
+            (idle, self.fits(&registry, bytes))
+        };
+        retire(idle);
+        fits
     }
 
     /// Take room for a workbook of `bytes`, closing idle workbooks first.
     fn reserve(&self, bytes: u64) -> Result<Reservation<'_>, LimitExceeded> {
+        let idle = {
+            let mut registry = self.write();
+            self.sweep(&mut registry, Instant::now())
+        };
+        // Freed before the workbook they made room for is parsed. This is
+        // blocking work already, so there is no thread to hand it to.
+        drop(idle);
+
         let mut registry = self.write();
-        self.sweep(&mut registry, Instant::now());
         self.fits(&registry, bytes)?;
         // Readers beyond a workbook's first take from the budget without the
         // registry lock, so the bytes are taken, not just checked.
@@ -1006,6 +1020,8 @@ impl WorkbookStore {
             reader_bytes,
             budget: Arc::clone(&self.budget),
             last_used: Mutex::new(Instant::now()),
+            #[cfg(test)]
+            on_free: Mutex::new(None),
         });
 
         Ok((reservation, entry))
@@ -1054,11 +1070,12 @@ impl WorkbookStore {
     ///
     /// Panics if the store lock was poisoned by a panic on another thread.
     pub fn close(&self, id: &str) -> bool {
-        let mut registry = self.write();
-        let Some(entry) = registry.entries.remove(id) else {
+        // The lock is released at the end of this statement.
+        let Some(entry) = self.write().entries.remove(id) else {
             return false;
         };
         self.budget.give(entry.held_bytes);
+        retire(vec![entry]);
         true
     }
 
@@ -1069,22 +1086,26 @@ impl WorkbookStore {
     ///
     /// Panics if the store lock was poisoned by a panic on another thread.
     pub fn evict_idle(&self) -> usize {
-        self.sweep(&mut self.write(), Instant::now())
+        let idle = self.sweep(&mut self.write(), Instant::now());
+        let closed = idle.len();
+        retire(idle);
+        closed
     }
 
-    /// Close every workbook unused for at least the idle TTL as of `now`.
+    /// Take every workbook unused for at least the idle TTL as of `now` out
+    /// of `registry` and give back its bytes. The workbooks are returned, not
+    /// freed: the caller holds the lock every lookup waits for.
     ///
     /// A workbook some RPC still holds is in use whatever its timestamp says,
     /// so a read that outlasts the TTL keeps its handle. Its clock restarts at
     /// every sweep that finds it busy, so it goes idle about when the read
     /// ends rather than when it began.
-    fn sweep(&self, registry: &mut Registry, now: Instant) -> usize {
+    fn sweep(&self, registry: &mut Registry, now: Instant) -> Vec<Arc<WorkbookEntry>> {
         let ttl = self.limits.idle_ttl;
+        let mut idle = Vec::new();
         if ttl.is_zero() {
-            return 0;
+            return idle;
         }
-        let before = registry.entries.len();
-        let mut freed = 0u64;
         registry.entries.retain(|_, entry| {
             if Arc::strong_count(entry) > 1 {
                 entry.touch(now);
@@ -1093,11 +1114,12 @@ impl WorkbookStore {
             if now.saturating_duration_since(entry.last_used()) < ttl {
                 return true;
             }
-            freed += entry.held_bytes;
+            idle.push(Arc::clone(entry));
             false
         });
-        self.budget.give(freed);
-        before - registry.entries.len()
+        self.budget
+            .give(idle.iter().map(|entry| entry.held_bytes).sum());
+        idle
     }
 
     /// Start the task that closes idle workbooks, on the current tokio
@@ -1161,251 +1183,21 @@ impl WorkbookStore {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture(name: &str) -> Vec<u8> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("demos/sample-data")
-            .join(name);
-        std::fs::read(path).expect("read fixture")
+/// Free closed workbooks on the blocking pool when there is a runtime to ask,
+/// and here when there is not.
+///
+/// A large workbook is hundreds of megabytes and, with its shared strings,
+/// millions of heap blocks. Freeing that takes long enough to hold up every
+/// other request on an async worker thread, and closing is called from there.
+/// One a read still holds is not freed here but when that read ends.
+fn retire(entries: Vec<Arc<WorkbookEntry>>) {
+    if entries.is_empty() {
+        return;
     }
-
-    fn open(store: &WorkbookStore, name: &str) -> Result<(String, Arc<WorkbookEntry>), StoreError> {
-        store.open(fixture(name), pb::WorkbookFormat::Unspecified, None)
-    }
-
-    fn limits(max_open_workbooks: usize, max_store_bytes: u64, idle_ttl: Duration) -> StoreLimits {
-        StoreLimits {
-            max_open_workbooks,
-            max_store_bytes,
-            idle_ttl,
-            inflate: InflateLimits::default(),
-        }
-    }
-
-    const TTL: Duration = Duration::from_secs(60);
-
-    /// A workbook nobody uses for the TTL is closed and its bytes released;
-    /// one used just inside it stays.
-    #[test]
-    fn idle_workbooks_are_closed_after_the_ttl() {
-        let store = WorkbookStore::with_limits(limits(8, u64::MAX, TTL));
-        let (id, entry) = open(&store, "date.xlsx").expect("open");
-        let opened_at = entry.last_used();
-        drop(entry);
-
-        let almost = opened_at + TTL - Duration::from_millis(1);
-        assert_eq!(store.sweep(&mut store.write(), almost), 0);
-        assert!(store.held_bytes() > 0);
-
-        assert_eq!(store.sweep(&mut store.write(), opened_at + TTL), 1);
-        assert!(store.get(&id).is_none(), "an expired handle is gone");
-        assert_eq!(store.held_bytes(), 0, "and so are its bytes");
-    }
-
-    /// A workbook an RPC still holds is in use however old its last lookup
-    /// is, and its idle clock restarts from the last sweep that saw it busy.
-    #[test]
-    fn a_workbook_in_use_is_never_idle() {
-        let store = WorkbookStore::with_limits(limits(8, u64::MAX, TTL));
-        let (id, reading) = open(&store, "date.xlsx").expect("open");
-
-        let much_later = reading.last_used() + TTL * 10;
-        assert_eq!(store.sweep(&mut store.write(), much_later), 0);
-
-        drop(reading);
-        let half = much_later + TTL / 2;
-        assert_eq!(
-            store.sweep(&mut store.write(), half),
-            0,
-            "idle only since the read ended"
-        );
-        assert_eq!(store.sweep(&mut store.write(), much_later + TTL), 1);
-        assert!(store.get(&id).is_none());
-    }
-
-    /// Every lookup is a use.
-    #[test]
-    fn a_lookup_restarts_the_idle_clock() {
-        let store = WorkbookStore::with_limits(limits(8, u64::MAX, TTL));
-        let (id, entry) = open(&store, "date.xlsx").expect("open");
-        let opened_at = entry.last_used();
-        std::thread::sleep(Duration::from_millis(5));
-        let _ = store.get(&id).expect("open handle");
-        assert!(entry.last_used() > opened_at);
-    }
-
-    /// A zero TTL keeps workbooks until they are closed.
-    #[test]
-    fn a_zero_ttl_never_expires() {
-        let store = WorkbookStore::with_limits(limits(8, u64::MAX, Duration::ZERO));
-        let (id, entry) = open(&store, "date.xlsx").expect("open");
-        let far = entry.last_used() + Duration::from_secs(1_000_000);
-        drop(entry);
-        assert_eq!(store.sweep(&mut store.write(), far), 0);
-        assert!(store.get(&id).is_some());
-    }
-
-    /// Past the workbook cap an open is refused, and closing one makes room.
-    #[test]
-    fn the_workbook_cap_refuses_the_next_open() {
-        let store = WorkbookStore::with_limits(limits(1, u64::MAX, TTL));
-        let (id, _) = open(&store, "date.xlsx").expect("first open");
-
-        let refused = open(&store, "date.xlsx").err().expect("the cap is 1");
-        assert!(matches!(
-            refused,
-            StoreError::Limit(LimitExceeded::OpenWorkbooks { max: 1 })
-        ));
-
-        assert!(store.close(&id));
-        open(&store, "date.xlsx").expect("a closed handle's room is reusable");
-    }
-
-    /// A workbook that would take the open ones past the byte budget is
-    /// refused, and the budget counts only what is open.
-    #[test]
-    fn the_byte_budget_refuses_a_workbook_that_does_not_fit() {
-        let size = fixture("date.xlsx").len() as u64;
-        let store = WorkbookStore::with_limits(limits(8, size + size / 2, TTL));
-        let (id, _) = open(&store, "date.xlsx").expect("first open fits");
-        assert_eq!(store.held_bytes(), size);
-
-        let refused = open(&store, "date.xlsx").err().expect("two do not fit");
-        assert!(matches!(
-            refused,
-            StoreError::Limit(LimitExceeded::StoreBytes { needed, held, .. })
-                if needed == size && held == size
-        ));
-        assert!(store.admits(size).is_err(), "the early check agrees");
-
-        assert!(store.close(&id));
-        assert_eq!(store.held_bytes(), 0);
-        open(&store, "date.xlsx").expect("fits again once closed");
-    }
-
-    /// An open that fails to parse gives back the room it reserved.
-    #[test]
-    fn a_failed_open_gives_its_room_back() {
-        let store = WorkbookStore::with_limits(limits(1, u64::MAX, TTL));
-        let refused = store
-            .open(
-                b"not a workbook".to_vec(),
-                pb::WorkbookFormat::Unspecified,
-                None,
-            )
-            .err()
-            .expect("garbage does not parse");
-        assert!(matches!(refused, StoreError::Unreadable(_)));
-        assert_eq!(store.held_bytes(), 0);
-        open(&store, "date.xlsx").expect("the only slot is free again");
-    }
-
-    /// A transient workbook is charged while it is read, never gets an id,
-    /// and gives everything back when the read returns.
-    #[test]
-    fn a_transient_workbook_holds_room_only_while_read() {
-        let store = WorkbookStore::with_limits(limits(1, u64::MAX, TTL));
-        let bytes = fixture("date.xlsx");
-        let sheets = store
-            .with_transient(bytes, pb::WorkbookFormat::Unspecified, None, |entry| {
-                assert!(store.held_bytes() > 0, "charged while read");
-                assert!(store.is_empty(), "never registered");
-                let refused = open(&store, "date.xlsx").err().expect("the slot is taken");
-                assert!(matches!(refused, StoreError::Limit(_)));
-                entry.metadata.sheets.len()
-            })
-            .expect("opens");
-        assert!(sheets > 0);
-        assert_eq!(store.held_bytes(), 0);
-        open(&store, "date.xlsx").expect("the only slot is free again");
-    }
-
-    /// A format list parses in any case and order, and an unknown or empty
-    /// one is an error rather than a server that accepts nothing.
-    #[test]
-    fn format_lists_parse() {
-        let set: FormatSet = " ODS, xlsx ".parse().expect("two formats");
-        assert!(set.accepts(pb::WorkbookFormat::Ods));
-        assert!(set.accepts(pb::WorkbookFormat::Xlsx));
-        assert!(!set.accepts(pb::WorkbookFormat::Xls));
-        assert!(!set.accepts(pb::WorkbookFormat::Unspecified));
-        assert_eq!(set.to_string(), "xlsx,ods");
-        assert_eq!("xlsx,xlsb,xls,ods".parse::<FormatSet>(), Ok(FormatSet::ALL));
-        assert!("xlsx,csv".parse::<FormatSet>().is_err());
-        assert!(" , ".parse::<FormatSet>().is_err());
-    }
-
-    /// A damaged workbook that auto-detection gives up on still says what each
-    /// accepted format made of it, so "not accepted" is not the whole answer.
-    #[test]
-    fn a_failed_detection_keeps_the_error_of_every_format_it_tried() {
-        let store = WorkbookStore::with_limits(limits(8, u64::MAX, TTL))
-            .with_formats("xlsx,xlsb".parse().expect("two formats"));
-        // A real xlsx cut in half: a zip with no central directory.
-        let mut damaged = fixture("date.xlsx");
-        damaged.truncate(damaged.len() / 2);
-        let err = store
-            .open(damaged, pb::WorkbookFormat::Unspecified, None)
-            .err()
-            .expect("half a workbook does not open");
-        let StoreError::NoAcceptedFormat { attempts, .. } = &err else {
-            panic!("expected NoAcceptedFormat, got {err}");
-        };
-        assert_eq!(
-            attempts
-                .iter()
-                .map(|(format, _)| *format)
-                .collect::<Vec<_>>(),
-            vec![pb::WorkbookFormat::Xlsx, pb::WorkbookFormat::Xlsb],
-            "one entry per accepted format, in detection order"
-        );
-        assert_eq!(attempts[0].1.kind, pb::CalamineErrorKind::Xlsx as i32);
-        assert!(!attempts[0].1.message.is_empty());
-        let text = err.to_string();
-        assert!(
-            text.contains(&format!("xlsx: {}", attempts[0].1.message)),
-            "the status text carries the cause: {text}"
-        );
-        assert_eq!(store.held_bytes(), 0);
-    }
-
-    /// A refused format is refused before anything is parsed or reserved.
-    #[test]
-    fn a_refused_format_holds_nothing() {
-        let store = WorkbookStore::with_limits(limits(8, u64::MAX, TTL))
-            .with_formats("xlsx".parse().expect("one format"));
-        let named = store
-            .open(fixture("date.ods"), pb::WorkbookFormat::Ods, None)
-            .err()
-            .expect("ods is refused");
-        assert!(matches!(named, StoreError::FormatRefused { .. }));
-        let detected = open(&store, "date.ods").err().expect("never detected");
-        assert!(matches!(detected, StoreError::NoAcceptedFormat { .. }));
-        assert_eq!(store.held_bytes(), 0);
-        assert!(store.is_empty());
-        open(&store, "date.xlsx").expect("xlsx is accepted");
-    }
-
-    /// Idle workbooks are closed to make room for an open that needs it, even
-    /// with no reaper running.
-    #[test]
-    fn idle_workbooks_make_room_for_new_ones() {
-        let store = WorkbookStore::with_limits(limits(1, u64::MAX, TTL));
-        let (stale, entry) = open(&store, "date.xlsx").expect("first open");
-        let Some(long_ago) = Instant::now().checked_sub(TTL * 2) else {
-            return; // A clock this close to its epoch cannot express the case.
-        };
-        entry.touch(long_ago);
-        drop(entry);
-
-        assert!(
-            store.admits(1).is_ok(),
-            "the idle workbook is closed to admit"
-        );
-        open(&store, "date.xlsx").expect("second open takes its place");
-        assert!(store.get(&stale).is_none());
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn_blocking(move || drop(entries));
     }
 }
+
+#[cfg(test)]
+mod tests;

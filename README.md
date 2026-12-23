@@ -135,7 +135,10 @@ partition or a `CloseWorkbook` that times out each leave one behind. So the
 store is bounded three ways. A workbook nobody has used for
 `GRPC_CALAMINE_HANDLE_TTL_SECS` is closed for its client, and any later call
 on its id gets `NOT_FOUND`; one that a read is still streaming is in use, so
-a read that takes longer than the TTL keeps its handle. Past
+a read that takes longer than the TTL keeps its handle. A client that cancels
+`OpenWorkbook`, or whose deadline passes, while the workbook is still being
+parsed never learns the id, so that workbook does not wait for the TTL: it is
+closed as soon as the parse ends (a parse cannot be interrupted). Past
 `GRPC_CALAMINE_MAX_OPEN_WORKBOOKS` workbooks, or past
 `GRPC_CALAMINE_MAX_STORE_BYTES` of uploaded bytes held between them, the
 next `OpenWorkbook` is refused with `RESOURCE_EXHAUSTED`, during the upload

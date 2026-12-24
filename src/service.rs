@@ -8,7 +8,7 @@
 //! concurrently. Workbook bytes are kept in memory only.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::io::{Read, Seek};
 use std::rc::Rc;
@@ -98,20 +98,6 @@ const DEFAULT_UPLOAD_DEADLINE: std::time::Duration = std::time::Duration::from_s
 /// far below the frame limit.
 const DEFAULT_MAX_ROWS_PER_MESSAGE: usize = 256;
 
-/// How long the first row of a batch may wait for company.
-///
-/// Bounds the latency batching adds. Small enough to be invisible in a live
-/// view, large enough that a fast parser fills the row cap long before it
-/// expires.
-const DEFAULT_LINGER: std::time::Duration = std::time::Duration::from_millis(5);
-
-/// Rows between linger-deadline checks once a batch is large enough for the
-/// clock read to be worth amortizing. Below this the deadline is checked every
-/// row, because a batch that never gets this big would otherwise never flush
-/// on its deadline at all, which is exactly the slow-parser case the linger
-/// exists for.
-const LINGER_CHECK_EVERY: usize = 32;
-
 /// Hard ceiling on `max_rows_per_message`, whatever the caller asks for.
 ///
 /// The byte cap below is the real bound; this only stops an absurd request
@@ -132,6 +118,13 @@ const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// workbook. A quarter of the frame limit leaves room for the estimate to be
 /// wrong.
 const MAX_BATCH_BYTES: usize = MAX_FRAME_BYTES / 4;
+
+/// Estimated payload past which a batch is sent as more than one `rows` event.
+///
+/// Half of the 4 MiB a gRPC client accepts by default, so a wide sheet does
+/// not end the stream of a client that kept that default. A single row past
+/// this still travels whole.
+const MAX_ROWS_EVENT_BYTES: usize = 2 * 1024 * 1024;
 
 /// Upper bound on the string bytes packed into one `StringTableChunk`, kept
 /// far under `MAX_FRAME_BYTES` so a burst of fresh strings (a wide sheet's
@@ -158,25 +151,25 @@ const MAX_DECLARED_COLUMNS: usize = 16_384;
 /// margin still lands inside the frame limit, because the cap is a quarter of
 /// it.
 fn approx_row_bytes(values: &[pb::CellData]) -> usize {
+    values.iter().map(approx_cell_bytes).sum()
+}
+
+/// One cell's share of [`approx_row_bytes`].
+fn approx_cell_bytes(cell: &pb::CellData) -> usize {
     /// Field tag, length prefix, and the `CellData` submessage header.
     const PER_CELL: usize = 6;
-    values
-        .iter()
-        .map(|cell| {
-            PER_CELL
-                + cell.formula.as_ref().map_or(0, |s| s.len() + 6)
-                + if cell.style_id.is_some() { 6 } else { 0 }
-                + match &cell.value {
-                    Some(
-                        pb::cell_data::Value::StringValue(s)
-                        | pb::cell_data::Value::SharedStringValue(s)
-                        | pb::cell_data::Value::DateTimeIso(s)
-                        | pb::cell_data::Value::DurationIso(s),
-                    ) => s.len(),
-                    _ => 8,
-                }
-        })
-        .sum()
+    PER_CELL
+        + cell.formula.as_ref().map_or(0, |s| s.len() + 6)
+        + if cell.style_id.is_some() { 6 } else { 0 }
+        + match &cell.value {
+            Some(
+                pb::cell_data::Value::StringValue(s)
+                | pb::cell_data::Value::SharedStringValue(s)
+                | pb::cell_data::Value::DateTimeIso(s)
+                | pb::cell_data::Value::DurationIso(s),
+            ) => s.len(),
+            _ => 8,
+        }
 }
 
 /// Total cells in a declared extent, tolerating a degenerate declaration.
@@ -705,7 +698,9 @@ fn abort_unsorted(
             "sheet {sheet_name:?}: a cell at row {row}, column {col} arrived after \
              rows past it had already been streamed. The worksheet's rows are not \
              in ascending order, and this stream had committed too far to place it. \
-             Retry with a larger max_rows_per_message to widen the repair window."
+             Retry with a larger max_rows_per_message to widen the repair window, \
+             which holds at most {} MiB of rows.",
+            MAX_BATCH_BYTES / (1024 * 1024)
         ),
     );
 }
@@ -910,27 +905,32 @@ impl StringTable {
     }
 }
 
+/// One unsent row and its [`approx_row_bytes`].
+#[derive(Default)]
+struct QueuedRow {
+    values: Vec<pb::CellData>,
+    bytes: usize,
+}
+
 /// Accumulates rows and decides when to hand them to the channel.
 ///
-/// This is Kafka's producer policy: fill up to `batch.size` rows, but never
-/// hold the first row of a batch longer than `linger`. Waiting is what buys
-/// the throughput, because the cost being amortized is per *message*, not per
-/// row, in every client stack. An earlier version flushed as soon as the
-/// channel had capacity (`linger.ms = 0`); that never batched at all here,
-/// because calamine is the slow side of this pipeline and the consumer has
-/// always drained by the time the next row is parsed.
+/// A batch leaves when it holds `cap` rows or `MAX_BATCH_BYTES`, and at the end
+/// of the sheet. Waiting is what buys the throughput, because the cost being
+/// amortized is per *message*, not per row, in every client stack. An earlier
+/// version flushed as soon as the channel had capacity; that never batched at
+/// all here, because calamine is the slow side of this pipeline and the
+/// consumer has always drained by the time the next row is parsed.
 ///
-/// The linger bounds the added latency, so a sheet that parses slowly still
-/// streams rather than stalling until `cap` rows exist.
+/// No clock closes a batch. The queue is also the window in which a row that
+/// arrives late is still put in its place, so a deadline would let the speed of
+/// the machine decide whether an unsorted sheet can be read.
 struct RowBatcher {
-    rows: Vec<pb::WorksheetRow>,
+    /// The unsent rows by row index, so an unsorted sheet leaves sorted.
+    rows: BTreeMap<u32, QueuedRow>,
     cap: usize,
     /// Estimated encoded size of everything in `rows`, so a wide sheet closes
     /// a batch on bytes long before the row cap builds an unencodable message.
     pending_bytes: usize,
-    linger: std::time::Duration,
-    /// When the batch's first row was queued.
-    opened_at: Option<std::time::Instant>,
     /// Carrier choice only: when true each queued row leaves as its own `row`
     /// event instead of one `rows` batch, as `max_rows_per_message = 1`
     /// requires.
@@ -974,7 +974,7 @@ impl RowBatcher {
         };
         let single = requested == 1;
         Self {
-            rows: Vec::new(),
+            rows: BTreeMap::new(),
             // Single mode queues to the same depth as the default; only the
             // carrier differs, so repair reach is identical either way.
             cap: if single {
@@ -983,8 +983,6 @@ impl RowBatcher {
                 requested
             },
             pending_bytes: 0,
-            linger: DEFAULT_LINGER,
-            opened_at: None,
             single,
             next_expected: None,
             highest_sent: None,
@@ -1039,57 +1037,61 @@ impl RowBatcher {
         self.highest_sent.is_none_or(|sent| row_index > sent)
     }
 
-    /// Queue one row, flushing on the row cap or the linger deadline.
+    /// Queue a finished row, flushing on the row cap or the byte cap.
     /// Returns false once the client has gone away.
     ///
-    /// Rows may be queued out of order; [`RowBatcher::flush`] sorts. A row
-    /// index already queued merges into it rather than being duplicated, which
-    /// an unsorted sheet reaches by revisiting a row it has passed.
+    /// Finished rows come in ascending order: the walk only ever moves on to a
+    /// later row, and a cell for one it has passed goes to
+    /// [`RowBatcher::place_late`].
     fn push(
         &mut self,
         tx: &mpsc::Sender<Result<pb::StreamWorksheetRangeResponse, Status>>,
         row_index: u32,
         values: Vec<pb::CellData>,
     ) -> bool {
-        if self.rows.is_empty() {
-            self.opened_at = Some(std::time::Instant::now());
-        }
-        // Ascending is the overwhelmingly common case and has to stay O(1);
-        // only an unsorted sheet pays for the scan.
-        if self
-            .rows
-            .last()
-            .is_none_or(|last| row_index > last.row_index)
-        {
-            self.pending_bytes += approx_row_bytes(&values);
-            self.rows.push(pb::WorksheetRow { row_index, values });
-        } else {
-            match self.rows.iter_mut().find(|r| r.row_index == row_index) {
-                Some(existing) => merge_row_values(&mut existing.values, values),
-                None => self.rows.push(pb::WorksheetRow { row_index, values }),
-            }
-            self.pending_bytes = self
-                .rows
-                .iter()
-                .map(|row| approx_row_bytes(&row.values))
-                .sum();
-        }
+        let bytes = approx_row_bytes(&values);
+        self.pending_bytes += bytes;
+        self.rows.insert(row_index, QueuedRow { values, bytes });
+        self.flush_if_full(tx)
+    }
 
-        // Either bound closes a batch. Bytes are the one that matters on a
-        // wide sheet, where the row cap alone would build a message the
-        // encoder then refuses.
-        if self.rows.len() >= self.cap || self.pending_bytes >= MAX_BATCH_BYTES {
-            return self.flush(tx);
+    /// Put a cell into a row the walk has already passed, opening that row if
+    /// nothing is queued for it yet. Returns false once the client has gone
+    /// away.
+    ///
+    /// Neither the queue nor the row is walked for it, so a large sheet written
+    /// backwards costs about what the same sheet in order does.
+    fn place_late(
+        &mut self,
+        tx: &mpsc::Sender<Result<pb::StreamWorksheetRangeResponse, Status>>,
+        row_index: u32,
+        column: usize,
+        value: pb::CellData,
+    ) -> bool {
+        let row = self.rows.entry(row_index).or_default();
+        self.pending_bytes -= row.bytes;
+        // As long as its own last value, like any other row, so a repaired
+        // sheet streams the same shape a sorted one would.
+        if column >= row.values.len() {
+            let empty = convert::empty_cell_data();
+            row.bytes += (column + 1 - row.values.len()) * approx_cell_bytes(&empty);
+            row.values.resize(column + 1, empty);
         }
-        // Reading the clock per row would cost more than it saves once a batch
-        // is large, so it is sampled then. While the batch is small it is
-        // checked every row: sampling alone meant a batch that never reached
-        // `LINGER_CHECK_EVERY` rows never flushed on its deadline at all,
-        // stranding a slow parser's rows until the row cap or end of sheet.
-        if (self.rows.len() < LINGER_CHECK_EVERY
-            || self.rows.len().is_multiple_of(LINGER_CHECK_EVERY))
-            && self.opened_at.is_some_and(|t| t.elapsed() >= self.linger)
-        {
+        row.bytes -= approx_cell_bytes(&row.values[column]);
+        row.bytes += approx_cell_bytes(&value);
+        row.values[column] = value;
+        self.pending_bytes += row.bytes;
+        self.flush_if_full(tx)
+    }
+
+    /// Either bound closes a batch. Bytes are the one that matters on a wide
+    /// sheet, where the row cap alone would build a message the encoder then
+    /// refuses.
+    fn flush_if_full(
+        &mut self,
+        tx: &mpsc::Sender<Result<pb::StreamWorksheetRangeResponse, Status>>,
+    ) -> bool {
+        if self.rows.len() >= self.cap || self.pending_bytes >= MAX_BATCH_BYTES {
             return self.flush(tx);
         }
         true
@@ -1097,11 +1099,10 @@ impl RowBatcher {
 
     /// Send whatever has accumulated. Returns false once the client is gone.
     ///
-    /// Rows are sorted here rather than on the way in, which is what lets an
-    /// unsorted sheet be repaired for free as long as it stays inside the
-    /// window. The queue is then split into contiguous runs: each run rides one
-    /// `rows` batch, and the space between two runs is announced as a single
-    /// `row_gap` instead of as the rows it covers.
+    /// The queue is split into contiguous runs: each run rides one `rows`
+    /// batch, and the space between two runs is announced as a single
+    /// `row_gap` instead of as the rows it covers. A run too large for one
+    /// event is cut where it passes [`MAX_ROWS_EVENT_BYTES`].
     fn flush(
         &mut self,
         tx: &mpsc::Sender<Result<pb::StreamWorksheetRangeResponse, Status>>,
@@ -1109,24 +1110,25 @@ impl RowBatcher {
         if self.rows.is_empty() {
             return true;
         }
-        self.opened_at = None;
         self.pending_bytes = 0;
         if !self.send_new_strings(tx) {
             return false;
         }
 
-        let mut queued = std::mem::take(&mut self.rows);
-        queued.sort_unstable_by_key(|row| row.row_index);
-
         let mut run: Vec<pb::WorksheetRow> = Vec::new();
-        for row in queued {
-            let breaks_run = run
-                .last()
-                .is_some_and(|last| row.row_index != last.row_index + 1);
-            if breaks_run && !self.send_run(tx, std::mem::take(&mut run)) {
-                return false;
+        let mut run_bytes = 0;
+        for (row_index, QueuedRow { values, bytes }) in std::mem::take(&mut self.rows) {
+            let breaks_run = run.last().is_some_and(|last| {
+                row_index != last.row_index + 1 || run_bytes + bytes > MAX_ROWS_EVENT_BYTES
+            });
+            if breaks_run {
+                if !self.send_run(tx, std::mem::take(&mut run)) {
+                    return false;
+                }
+                run_bytes = 0;
             }
-            run.push(row);
+            run_bytes += bytes;
+            run.push(pb::WorksheetRow { row_index, values });
         }
         self.send_run(tx, run)
     }
@@ -1160,24 +1162,6 @@ impl RowBatcher {
             return true;
         }
         send_event(tx, range_rows(run))
-    }
-}
-
-/// Fold a second set of values for the same row into the first.
-///
-/// Only an unsorted sheet reaches this, by writing cells for a row it had
-/// already passed. Later values win only where they carry something, so a
-/// merge never blanks a cell that was already populated.
-fn merge_row_values(into: &mut Vec<pb::CellData>, from: Vec<pb::CellData>) {
-    if from.len() > into.len() {
-        into.resize(from.len(), convert::empty_cell_data());
-    }
-    for (slot, value) in into.iter_mut().zip(from) {
-        if value.formula.is_some()
-            || !matches!(value.value, Some(pb::cell_data::Value::Empty(())) | None)
-        {
-            *slot = value;
-        }
     }
 }
 
@@ -1411,19 +1395,13 @@ fn emit_incremental<E: Display>(
         if open && row < current_row {
             // The row under construction is already past this cell, so the
             // cell belongs to a row the walk has left behind. That is
-            // repairable exactly while the row is still in the batcher's
-            // unsent queue, which the batcher alone knows; a late row is
-            // queued like any other, and `push` merges it into the queued row
-            // of the same index when there is one. `flush` sorts, so the
-            // repaired row still leaves in ascending order.
+            // repairable exactly while no row at or past it has been sent,
+            // which the batcher alone knows. The unsent rows are kept by row
+            // index, so the repaired row still leaves in ascending order.
             if !batcher.accepts(row) {
                 return abort_unsorted(tx, kind, sheet_name, row, col);
             }
-            // As long as its own last value, like any other row, so a repaired
-            // sheet streams the same shape a sorted one would.
-            let mut late = vec![convert::empty_cell_data(); idx + 1];
-            late[idx] = value;
-            if !batcher.push(tx, row, late) {
+            if !batcher.place_late(tx, row, idx, value) {
                 return;
             }
             continue;
@@ -2260,6 +2238,96 @@ mod tests {
 
         drop(first);
         let _again = service.admit_upload().expect("a released slot is reusable");
+    }
+
+    /// Which rows reach the caller depends on the sheet, never on how fast the
+    /// machine reads it: a parser that takes 20 ms per cell still has a fully
+    /// reversed sheet repaired, in either carrier.
+    #[test]
+    fn a_slow_parser_does_not_shrink_the_repair_window() {
+        for max_rows_per_message in [0, 1] {
+            let (tx, mut rx) = mpsc::channel(64);
+            let mut late_first = [4u32, 3, 2, 1, 0].into_iter();
+            emit_incremental(
+                pb::RangeStarted::default(),
+                calamine::Dimensions::new((0, 0), (4, 0)),
+                None,
+                || {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    Ok::<_, String>(late_first.next().map(|row| {
+                        let value = pb::cell_data::Value::FloatValue(f64::from(row));
+                        (row, 0, convert::cell_data(value))
+                    }))
+                },
+                pb::CalamineErrorKind::Xlsx,
+                &mut RowBatcher::new(max_rows_per_message, None),
+                &tx,
+            );
+            drop(tx);
+
+            let mut rows = Vec::new();
+            while let Some(event) = rx.blocking_recv() {
+                match event.expect("no status").event.expect("event kind") {
+                    pb::stream_worksheet_range_response::Event::Started(_) => {}
+                    pb::stream_worksheet_range_response::Event::Row(row) => rows.push(row),
+                    pb::stream_worksheet_range_response::Event::Rows(batch) => {
+                        rows.extend(batch.rows);
+                    }
+                    other => panic!("only rows were written, got {other:?}"),
+                }
+            }
+            let indices: Vec<u32> = rows.iter().map(|row| row.row_index).collect();
+            assert_eq!(indices, [0, 1, 2, 3, 4]);
+        }
+    }
+
+    /// The `rows` events of a wide sheet stay under the 4 MiB a gRPC client
+    /// accepts by default, and cutting a batch loses no row and adds no gap.
+    #[test]
+    fn a_wide_batch_leaves_in_events_a_default_client_accepts() {
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut batcher = RowBatcher::new(0, None);
+        for row in 0..100 {
+            let value = pb::cell_data::Value::FloatValue(1.5);
+            assert!(batcher.push(&tx, row, vec![convert::cell_data(value); 5_000]));
+        }
+        assert!(batcher.flush(&tx));
+        drop(tx);
+
+        let mut indices = Vec::new();
+        while let Some(event) = rx.blocking_recv() {
+            let event = event.expect("no status");
+            let size = prost::Message::encoded_len(&event);
+            assert!(size < 4 * 1024 * 1024, "one event is {size} bytes");
+            let Some(pb::stream_worksheet_range_response::Event::Rows(batch)) = event.event else {
+                panic!("consecutive rows travel in `rows` events alone");
+            };
+            indices.extend(batch.rows.iter().map(|row| row.row_index));
+        }
+        assert_eq!(indices, (0..100).collect::<Vec<_>>());
+    }
+
+    /// Late cells are priced as they are placed, also where one opens a row,
+    /// widens it or replaces a cell, so the byte cap still sees the batch.
+    #[test]
+    fn late_cells_keep_the_byte_estimate_true() {
+        let (tx, _rx) = mpsc::channel(64);
+        let mut batcher = RowBatcher::new(0, None);
+        let text = |s: &str| convert::cell_data(pb::cell_data::Value::StringValue(s.into()));
+        assert!(batcher.push(&tx, 9, vec![text("on time")]));
+        for (row, column, value) in [(4, 3, "late"), (4, 0, "a"), (4, 3, "longer"), (9, 2, "b")] {
+            assert!(batcher.place_late(&tx, row, column, text(value)));
+        }
+
+        let row = &batcher.rows[&4];
+        assert_eq!(row.values.len(), 4);
+        assert_eq!(row.values[3], text("longer"));
+        let priced = |row: &QueuedRow| approx_row_bytes(&row.values);
+        assert!(batcher.rows.values().all(|row| row.bytes == priced(row)));
+        assert_eq!(
+            batcher.pending_bytes,
+            batcher.rows.values().map(priced).sum::<usize>()
+        );
     }
 
     /// An item that cannot be encoded under the frame limit is replaced by a

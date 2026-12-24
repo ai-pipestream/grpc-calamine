@@ -937,12 +937,16 @@ pub struct StreamWorksheetRangeRequest {
     pub sheet: ::core::option::Option<SheetSelector>,
     /// Upper bound on how many rows the server may pack into one `rows` event.
     ///
-    /// The server fills a batch up to this many rows, but never holds the first
-    /// row of a batch longer than a few milliseconds, so a slowly parsing sheet
-    /// still streams instead of stalling until the cap is reached. A batch is
-    /// also closed early once its encoded size approaches the frame limit,
-    /// which is what keeps a very wide sheet encodable regardless of this
-    /// value.
+    /// The server fills a batch up to this many rows. A batch is also closed
+    /// early once its encoded size grows large, which is what keeps a very wide
+    /// sheet encodable regardless of this value.
+    ///
+    /// This is also how far back a late row is repaired. A file may store its
+    /// rows out of order; the server puts a row in its place as long as no row
+    /// after it has been sent, and ends the stream with a terminal in-band error
+    /// once it cannot. A larger value repairs a sheet further out of order; 1
+    /// repairs as far as the default does. Which rows can be repaired depends on
+    /// the sheet and on this value, never on how fast the server reads it.
     ///
     /// 0 selects the server default. 1 disables batching, restoring one row per
     /// message. Very large values are capped by the server.

@@ -190,7 +190,8 @@ claims a trillion would otherwise reserve terabytes and abort the process.
 
 Hard limits (compile-time, `src/service.rs`): 512 MiB max workbook upload,
 32 MiB max gRPC frame, 64-event stream backpressure channel, 8 MiB per row
-batch, 65,536 rows per batch, 30 s upload stall, 30 s consumer stall.
+batch, sent as events of about 2 MiB, 65,536 rows per batch, 30 s upload
+stall, 30 s consumer stall.
 
 That last one is what keeps a client from taking the server down by opening
 streams and never reading them: a parse waits on a slow consumer, but not
@@ -272,8 +273,11 @@ bytes. It returns `workbook_id`, the detected format, and full metadata.
 
 `StreamWorksheetRange` sends a `RangeStarted` header, then dense rows
 anchored at column A, so a value's index is its absolute column. Rows
-arrive batched (`WorksheetRowBatch`, up to 256 rows, 5 ms linger); set
-`max_rows_per_message = 1` for one row per message. Setting
+arrive batched (`WorksheetRowBatch`, up to 256 rows); set
+`max_rows_per_message = 1` for one row per message. A file may store its rows
+out of order; a late row is put in its place as long as no row after it has
+been sent, and a sheet too far out of order for that ends with an in-band
+error. A larger `max_rows_per_message` repairs more. Setting
 `use_string_table = true` switches to dictionary encoding: `string_table`
 events define each distinct string once, cells carry `shared_string_id`,
 and every id is defined before the first row that references it. The

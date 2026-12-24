@@ -1276,6 +1276,18 @@ async fn out_of_order_beyond_repair_fails_in_band() {
     );
 }
 
+/// The way out that the error above names: with room for the whole sheet in
+/// one batch, the same file streams complete and in order.
+#[tokio::test]
+async fn a_larger_batch_repairs_a_row_the_default_cannot() {
+    let client = start_server().await;
+    let opened = upload(&client, "rows_late_backwards.xlsx").await;
+    let (_header, rows) = stream_range_batched(&client, &opened.workbook_id, 0, 1_000).await;
+
+    let (_, expected) = expected_rows("rows_late_backwards.xlsx", 0);
+    assert_eq!(populated_cells(&rows), populated_cells(&expected));
+}
+
 /// Every event of a range stream, in arrival order, with gaps left intact.
 ///
 /// The other collectors expand a gap so their assertions can compare against
